@@ -4,115 +4,271 @@ import pygame
 INK = (20, 20, 20)
 
 
-class Block:
-    def __init__(self, x, y, width=60, height=40, mass=5.0, friction=0.2):
-        self.x, self.y = float(x), float(y)
-        self.width, self.height = float(width), float(height)
-        self.mass, self.friction = float(mass), float(friction)
+class RigidBody:
+    """Base class for movable bodies with local/world coordinate transforms."""
+    def __init__(self, mass=5.0, friction=0.2):
+        self.angle = 0.0
+        self.mass = float(mass)
+        self.friction = float(friction)
         self.velocity = pygame.Vector2()
         self.acceleration = pygame.Vector2()
 
-    @property
-    def rect(self):
-        return pygame.Rect(round(self.x), round(self.y),
-                           max(1, round(self.width)), max(1, round(self.height)))
+    def local_to_world(self, point):
+        return self.position + pygame.Vector2(point).rotate(self.angle)
 
-    def contains(self, pos):
-        return self.rect.collidepoint(pos)
+    def world_to_local(self, point):
+        return (pygame.Vector2(point) - self.position).rotate(-self.angle)
+
+    def rotate(self, degrees):
+        self.angle = (self.angle + degrees) % 360
+
+    def move(self, delta):
+        self.position += pygame.Vector2(delta)
+
+    def attach_point(self, world_point):
+        """Store a world point in this body's local coordinates."""
+        return self.world_to_local(world_point)
+
+    def resolve_point(self, local_point):
+        return self.local_to_world(local_point)
+
+
+class Block(RigidBody):
+    def __init__(self, x, y, width=60, height=40, mass=5.0, friction=0.2):
+        super().__init__(mass, friction)
+        self.x, self.y = float(x), float(y)
+        self.width, self.height = float(width), float(height)
+
+    @property
+    def position(self):
+        return pygame.Vector2(self.x + self.width / 2, self.y + self.height / 2)
+
+    @position.setter
+    def position(self, value):
+        value = pygame.Vector2(value)
+        self.x = value.x - self.width / 2
+        self.y = value.y - self.height / 2
+
+    def vertices(self):
+        w, h = self.width / 2, self.height / 2
+        return [self.local_to_world(p) for p in
+                [(-w, -h), (w, -h), (w, h), (-w, h)]]
+
+    def contains(self, point):
+        local = self.world_to_local(point)
+        return abs(local.x) <= self.width / 2 and abs(local.y) <= self.height / 2
 
     def draw(self, surface, selected=False):
-        pygame.draw.rect(surface, INK, self.rect, 2)
+        pts = [(round(p.x), round(p.y)) for p in self.vertices()]
+        pygame.draw.polygon(surface, INK, pts, 2)
         if selected:
-            pygame.draw.rect(surface, (90, 90, 90), self.rect.inflate(8, 8), 1)
+            pygame.draw.polygon(surface, (100, 100, 100), pts, 1)
 
 
-class Wedge:
-    """A triangle whose three vertices can be dragged in Select mode."""
+class Wedge(RigidBody):
     def __init__(self, x, y, width, height, mass=5.0, friction=0.2):
-        self.vertices = [
-            pygame.Vector2(x, y + height),
-            pygame.Vector2(x + width, y + height),
-            pygame.Vector2(x, y),
+        super().__init__(mass, friction)
+        self.vertices_local = [
+            pygame.Vector2(-width / 3, height / 3),
+            pygame.Vector2(2 * width / 3, height / 3),
+            pygame.Vector2(-width / 3, -2 * height / 3),
         ]
-        self.mass, self.friction = float(mass), float(friction)
+        self.position = pygame.Vector2(x + width / 3, y + 2 * height / 3)
 
     @property
-    def x(self):
-        return min(p.x for p in self.vertices)
-
-    @property
-    def y(self):
-        return min(p.y for p in self.vertices)
-
-    @property
-    def width(self):
-        return max(p.x for p in self.vertices) - self.x
-
-    @property
-    def height(self):
-        return max(p.y for p in self.vertices) - self.y
+    def vertices(self):
+        return [self.local_to_world(p) for p in self.vertices_local]
 
     def points(self):
         return [(round(p.x), round(p.y)) for p in self.vertices]
 
-    def angle_degrees(self):
-        # Inclination of the bottom edge-to-apex slope.
-        p0, p1, p2 = self.vertices
-        dx, dy = p1.x - p0.x, p0.y - p2.y
-        return math.degrees(math.atan2(abs(dy), abs(dx))) if dx or dy else 0.0
+    def contains(self, point):
+        x, y = point
+        pts = self.points()
+        inside = False
+        j = len(pts) - 1
+        for i in range(len(pts)):
+            xi, yi = pts[i]
+            xj, yj = pts[j]
+            if ((yi > y) != (yj > y)) and (
+                x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi
+            ):
+                inside = not inside
+            j = i
+        return inside
 
-    def vertex_at(self, pos, radius=11):
-        mouse = pygame.Vector2(pos)
-        for i, point in enumerate(self.vertices):
-            if point.distance_to(mouse) <= radius:
-                return i
+    def vertex_at(self, point, radius=11):
+        mouse = pygame.Vector2(point)
+        for index, vertex in enumerate(self.vertices):
+            if vertex.distance_to(mouse) <= radius:
+                return index
         return None
 
-    def contains(self, pos):
-        return pygame.draw.polygon  # handled by point-in-polygon below
+    def set_vertex_world(self, index, point):
+        self.vertices_local[index] = self.world_to_local(point)
 
-    def draw(self, surface, selected=False, dragging_vertex=None):
+    def angle_degrees(self):
+        _, base_right, apex = self.vertices
+        slope = apex - base_right
+        return abs(math.degrees(math.atan2(slope.y, slope.x)))
+
+    def draw(self, surface, selected=False):
         pygame.draw.polygon(surface, INK, self.points(), 2)
         if selected:
-            for i, p in enumerate(self.vertices):
+            for p in self.vertices:
                 pygame.draw.circle(surface, INK, (round(p.x), round(p.y)), 5, 1)
-        if dragging_vertex is not None:
-            label_font = pygame.font.SysFont("Arial", 17)
-            label = label_font.render(f"{self.angle_degrees():.1f}°", True, INK)
-            p0, p1, p2 = self.vertices
-            mid = (p0 + p1 + p2) / 3
-            surface.blit(label, (round(mid.x + 10), round(mid.y - 24)))
 
 
-class Disk:
+class Disk(RigidBody):
     def __init__(self, center, radius=30, mass=5.0, friction=0.2):
-        self.center = pygame.Vector2(center)
+        super().__init__(mass, friction)
+        self.position = pygame.Vector2(center)
         self.radius = float(radius)
-        self.mass, self.friction = float(mass), float(friction)
 
-    def contains(self, pos):
-        return self.center.distance_to(pos) <= self.radius
+    def contains(self, point):
+        return self.position.distance_to(point) <= self.radius
+
+    def draw(self, surface, selected=False):
+        c = (round(self.position.x), round(self.position.y))
+        pygame.draw.circle(surface, INK, c, max(2, round(self.radius)), 2)
+        tip = self.local_to_world((self.radius, 0))
+        pygame.draw.line(surface, INK, c, (round(tip.x), round(tip.y)), 1)
+        if selected:
+            pygame.draw.circle(surface, (100, 100, 100), c, round(self.radius + 5), 1)
+
+
+class Pulley:
+    """Pulley with a visible hinge pin; hinge may be fixed or body-mounted."""
+    def __init__(self, center, radius=28, mass=2.0):
+        self._center = pygame.Vector2(center)
+        self.radius = float(radius)
+        self.mass = float(mass)
+        self.friction = 0.0
+        self.angle = 0.0
+        self.hinge_body = None
+        self.hinge_local = None
+
+    @property
+    def center(self):
+        if self.hinge_body is not None:
+            return self.hinge_body.resolve_point(self.hinge_local)
+        return self._center
+
+    @center.setter
+    def center(self, point):
+        point = pygame.Vector2(point)
+        if self.hinge_body is not None:
+            self.hinge_local = self.hinge_body.attach_point(point)
+        else:
+            self._center = point
+
+    @property
+    def hinge_point(self):
+        return self.center
+
+    def attach_to(self, body, world_point):
+        self.hinge_body = body
+        self.hinge_local = body.attach_point(world_point)
+        self._center = pygame.Vector2(world_point)
+
+    def detach(self):
+        self._center = self.center.copy()
+        self.hinge_body = None
+        self.hinge_local = None
+
+    def move(self, delta):
+        self.center = self.center + pygame.Vector2(delta)
+
+    def rotate(self, degrees):
+        self.angle = (self.angle + degrees) % 360
+
+    def contains(self, point):
+        return self.center.distance_to(point) <= self.radius + 5
+
+    def hinge_hit(self, point, radius=12):
+        return self.center.distance_to(point) <= radius
 
     def draw(self, surface, selected=False):
         c = (round(self.center.x), round(self.center.y))
-        pygame.draw.circle(surface, INK, c, max(2, round(self.radius)), 2)
-        # Small centre mark distinguishes a disk from a pulley.
-        pygame.draw.line(surface, INK, (c[0]-4, c[1]), (c[0]+4, c[1]), 1)
-        pygame.draw.line(surface, INK, (c[0], c[1]-4), (c[0], c[1]+4), 1)
+        pygame.draw.circle(surface, INK, c, max(3, round(self.radius)), 2)
+        spoke = self.center + pygame.Vector2(self.radius * 0.72, 0).rotate(self.angle)
+        pygame.draw.line(surface, INK, c, (round(spoke.x), round(spoke.y)), 1)
+        # The central double-ring is the draggable hinge/attachment handle.
+        pygame.draw.circle(surface, INK, c, 7, 2)
+        pygame.draw.circle(surface, INK, c, 2)
         if selected:
-            pygame.draw.circle(surface, INK, c, round(self.radius + 5), 1)
+            pygame.draw.circle(surface, (100, 100, 100), c, round(self.radius + 5), 1)
 
 
 class Rope:
+    """A visual rope with independently draggable, body-anchored endpoints."""
     def __init__(self, start, end):
-        self.start, self.end = pygame.Vector2(start), pygame.Vector2(end)
+        self._start = pygame.Vector2(start)
+        self._end = pygame.Vector2(end)
+        self.start_anchor = None  # (RigidBody, local_point)
+        self.end_anchor = None
         self.massless = True
+        self.route = None
+
+    @property
+    def start(self):
+        if self.start_anchor is not None:
+            body, local = self.start_anchor
+            return body.resolve_point(local)
+        return self._start
+
+    @start.setter
+    def start(self, point):
+        self._start = pygame.Vector2(point)
+        self.start_anchor = None
+
+    @property
+    def end(self):
+        if self.end_anchor is not None:
+            body, local = self.end_anchor
+            return body.resolve_point(local)
+        return self._end
+
+    @end.setter
+    def end(self, point):
+        self._end = pygame.Vector2(point)
+        self.end_anchor = None
+
+    def attach_endpoint(self, index, body, world_point):
+        anchor = (body, body.attach_point(world_point))
+        if index == 0:
+            self.start_anchor = anchor
+            self._start = pygame.Vector2(world_point)
+        else:
+            self.end_anchor = anchor
+            self._end = pygame.Vector2(world_point)
+
+    def detach_endpoint(self, index):
+        if index == 0:
+            self._start = self.start.copy()
+            self.start_anchor = None
+        else:
+            self._end = self.end.copy()
+            self.end_anchor = None
+
+    def endpoint_at(self, point, radius=12):
+        p = pygame.Vector2(point)
+        if self.start.distance_to(p) <= radius:
+            return 0
+        if self.end.distance_to(p) <= radius:
+            return 1
+        return None
 
     def draw(self, surface, selected=False):
-        pygame.draw.line(surface, INK, self.start, self.end, 2)
+        points = self.route if self.route else [self.start, self.end]
+        if len(points) >= 2:
+            pygame.draw.lines(
+                surface, INK, False,
+                [(round(p.x), round(p.y)) for p in points], 2
+            )
         if selected:
             for p in (self.start, self.end):
-                pygame.draw.circle(surface, INK, (round(p.x), round(p.y)), 4, 1)
+                pygame.draw.circle(surface, INK, (round(p.x), round(p.y)), 6, 1)
 
 
 class Spring:
@@ -142,29 +298,6 @@ class Spring:
                 pygame.draw.circle(surface, INK, (round(p.x), round(p.y)), 4, 1)
 
 
-class Pulley:
-    def __init__(self, center, radius=28, mass=2.0):
-        self.center = pygame.Vector2(center)
-        self.radius = float(radius)
-        self.mass = float(mass)
-
-    @property
-    def rope_ends(self):
-        # Idealized left/right tangent contact points.
-        return (self.center + pygame.Vector2(-self.radius, 0),
-                self.center + pygame.Vector2(self.radius, 0))
-
-    def contains(self, pos):
-        return self.center.distance_to(pos) <= self.radius + 5
-
-    def draw(self, surface, selected=False):
-        c = (round(self.center.x), round(self.center.y))
-        pygame.draw.circle(surface, INK, c, round(self.radius), 2)
-        pygame.draw.circle(surface, INK, c, 3, 2)
-        if selected:
-            pygame.draw.circle(surface, INK, c, round(self.radius + 5), 1)
-
-
 class Floor:
     def __init__(self, y, start_x, end_x):
         self.y, self.start_x, self.end_x = y, start_x, end_x
@@ -176,19 +309,46 @@ class Floor:
             pygame.draw.line(surface, INK, (x, self.y), (x - 8, self.y + 8), 1)
 
 
-def point_in_polygon(point, polygon):
-    x, y = point
-    inside = False
-    j = len(polygon) - 1
-    for i in range(len(polygon)):
-        xi, yi = polygon[i]
-        xj, yj = polygon[j]
-        if ((yi > y) != (yj > y)) and (
-            x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-9) + xi
-        ):
-            inside = not inside
-        j = i
-    return inside
+def point_segment_distance(point, a, b):
+    ab = b - a
+    if ab.length_squared() == 0:
+        return pygame.Vector2(point).distance_to(a)
+    t = max(0.0, min(1.0, (pygame.Vector2(point) - a).dot(ab) / ab.length_squared()))
+    return pygame.Vector2(point).distance_to(a + t * ab)
+
+
+def route_rope_over_pulley(rope, pulley):
+    """Return a sampled tangent/arc path if the straight rope crosses a pulley."""
+    c = pulley.center
+    p1, p2 = rope.start, rope.end
+    r = pulley.radius + 1.5
+    if point_segment_distance(c, p1, p2) > r + 5:
+        return None
+    d1, d2 = p1.distance_to(c), p2.distance_to(c)
+    if d1 <= r or d2 <= r:
+        return None
+
+    a1 = math.atan2(p1.y - c.y, p1.x - c.x)
+    a2 = math.atan2(p2.y - c.y, p2.x - c.x)
+    alpha1, alpha2 = math.acos(min(1, r / d1)), math.acos(min(1, r / d2))
+    candidates = []
+    for s1 in (-1, 1):
+        for s2 in (-1, 1):
+            t1, t2 = a1 + s1 * alpha1, a2 + s2 * alpha2
+            q1 = c + pygame.Vector2(math.cos(t1), math.sin(t1)) * r
+            q2 = c + pygame.Vector2(math.cos(t2), math.sin(t2)) * r
+            delta = (t2 - t1 + math.pi) % (2 * math.pi) - math.pi
+            score = p1.distance_to(q1) + abs(delta) * r + q2.distance_to(p2)
+            candidates.append((score, t1, delta, q1, q2))
+
+    _, t1, delta, q1, q2 = min(candidates, key=lambda item: item[0])
+    steps = max(8, int(abs(delta) * r / 5))
+    arc = [
+        c + pygame.Vector2(math.cos(t1 + delta * i / steps),
+                           math.sin(t1 + delta * i / steps)) * r
+        for i in range(steps + 1)
+    ]
+    return [p1, q1] + arc[1:-1] + [q2, p2]
 
 
 def draw_gravity_indicator(surface, font, enabled=True):
