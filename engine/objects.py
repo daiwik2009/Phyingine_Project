@@ -12,6 +12,7 @@ class RigidBody:
         self.friction = float(friction)
         self.velocity = pygame.Vector2()
         self.acceleration = pygame.Vector2()
+        self.angular_velocity = 0.0  # radians/second
 
     def local_to_world(self, point):
         return self.position + pygame.Vector2(point).rotate(self.angle)
@@ -108,9 +109,13 @@ class Wedge(RigidBody):
         self.vertices_local[index] = self.world_to_local(point)
 
     def angle_degrees(self):
-        _, base_right, apex = self.vertices
+        # Inclination of the sloping face relative to the horizontal base.
+        # Use absolute components so screen coordinates (y downward) do not
+        # flip the reported angle into an obtuse/negative value.
+        base_right = self.vertices[1]
+        apex = self.vertices[2]
         slope = apex - base_right
-        return abs(math.degrees(math.atan2(slope.y, slope.x)))
+        return math.degrees(math.atan2(abs(slope.y), abs(slope.x)))
 
     def draw(self, surface, selected=False):
         pygame.draw.polygon(surface, INK, self.points(), 2)
@@ -137,14 +142,12 @@ class Disk(RigidBody):
             pygame.draw.circle(surface, (100, 100, 100), c, round(self.radius + 5), 1)
 
 
-class Pulley:
-    """Pulley with a visible hinge pin; hinge may be fixed or body-mounted."""
+class Pulley(RigidBody):
+    """Dynamic circular pulley; a mounted hinge constrains its centre."""
     def __init__(self, center, radius=28, mass=2.0):
+        super().__init__(mass=mass, friction=0.25)
         self._center = pygame.Vector2(center)
         self.radius = float(radius)
-        self.mass = float(mass)
-        self.friction = 0.0
-        self.angle = 0.0
         self.hinge_body = None
         self.hinge_local = None
 
@@ -161,6 +164,14 @@ class Pulley:
             self.hinge_local = self.hinge_body.attach_point(point)
         else:
             self._center = point
+
+    @property
+    def position(self):
+        return self.center
+
+    @position.setter
+    def position(self, point):
+        self.center = point
 
     @property
     def hinge_point(self):
@@ -209,6 +220,8 @@ class Rope:
         self.end_anchor = None
         self.massless = True
         self.route = None
+        self.rest_length = self._start.distance_to(self._end)
+        self._just_created = True
 
     @property
     def start(self):
@@ -272,10 +285,45 @@ class Rope:
 
 
 class Spring:
+    """Visual spring with optional body-mounted endpoints and a rest length."""
     def __init__(self, start, end, coils=9, amplitude=8, spring_constant=100.0):
-        self.start, self.end = pygame.Vector2(start), pygame.Vector2(end)
+        self._start, self._end = pygame.Vector2(start), pygame.Vector2(end)
+        self.start_anchor = self.end_anchor = None
         self.coils, self.amplitude = coils, amplitude
-        self.spring_constant = float(spring_constant)
+        self.spring_constant = float(spring_constant)  # N/m
+        self.damping = 1.5  # N s/m
+        self.rest_length = self._start.distance_to(self._end)
+
+    @property
+    def start(self):
+        if self.start_anchor:
+            body, local = self.start_anchor
+            return body.resolve_point(local)
+        return self._start
+
+    @start.setter
+    def start(self, value):
+        self._start = pygame.Vector2(value)
+        self.start_anchor = None
+
+    @property
+    def end(self):
+        if self.end_anchor:
+            body, local = self.end_anchor
+            return body.resolve_point(local)
+        return self._end
+
+    @end.setter
+    def end(self, value):
+        self._end = pygame.Vector2(value)
+        self.end_anchor = None
+
+    def attach_endpoint(self, index, body, point):
+        anchor = (body, body.attach_point(point))
+        if index == 0:
+            self.start_anchor, self._start = anchor, pygame.Vector2(point)
+        else:
+            self.end_anchor, self._end = anchor, pygame.Vector2(point)
 
     def draw(self, surface, selected=False):
         axis = self.end - self.start
@@ -299,14 +347,22 @@ class Spring:
 
 
 class Floor:
-    def __init__(self, y, start_x, end_x):
-        self.y, self.start_x, self.end_x = y, start_x, end_x
+    """Customisable static horizontal surface; y is its top contact line."""
+    def __init__(self, y, start_x, end_x, friction=0.65, restitution=0.05):
+        self.y = float(y)
+        self.start_x, self.end_x = int(start_x), int(end_x)
+        self.friction = float(friction)
+        self.restitution = float(restitution)
+        self.visible = True
 
     def draw(self, surface):
-        pygame.draw.line(surface, INK, (self.start_x, self.y),
-                         (self.end_x, self.y), 2)
-        for x in range(self.start_x + 5, self.end_x, 18):
-            pygame.draw.line(surface, INK, (x, self.y), (x - 8, self.y + 8), 1)
+        if not self.visible:
+            return
+        pygame.draw.line(surface, INK, (int(self.start_x), round(self.y)),
+                         (int(self.end_x), round(self.y)), 3)
+        for x in range(int(self.start_x) + 5, int(self.end_x), 18):
+            pygame.draw.line(surface, INK, (x, round(self.y)),
+                             (x - 8, round(self.y) + 8), 1)
 
 
 def point_segment_distance(point, a, b):

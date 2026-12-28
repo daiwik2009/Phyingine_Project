@@ -6,6 +6,8 @@ from engine.objects import (
     Block, Wedge, Disk, Spring, Pulley, Rope, Floor,
     route_rope_over_pulley, draw_gravity_indicator,
 )
+from engine.physics import BODY_TYPES, step_bodies, draw_vector_arrow
+from engine.equations import PIXELS_PER_METRE
 
 pygame.init()
 WIDTH, HEIGHT, FPS = 1100, 700, 60
@@ -26,10 +28,13 @@ ACTIVE_COLOR = (65, 125, 190)
 WHITE = (245, 245, 245)
 INK = (20, 20, 20)
 
-TOOLS = ["select", "block", "wedge", "disk", "spring", "pulley", "rope"]
+TOOLS = ["select", "block", "wedge", "disk", "spring", "pulley", "rope", "slingshot"]
 active_tool = "select"
 scene_objects = []
 selected_object = None
+selected_objects = []
+selection_start = selection_end = None
+selection_rect_active = False
 dragging_vertex = None
 dragging_body = False
 dragging_hinge = False
@@ -37,14 +42,22 @@ dragging_rope_end = None  # (rope, endpoint index)
 last_mouse = None
 
 gravity_enabled = True
+physics_running = False
+launch_dragging = False
+launch_start = launch_pull = None
 GRAVITY = pygame.Vector2(0, 9.81)  # Scene setting only; dynamics come next.
 floor = Floor(FLOOR_Y, TOOLBAR_WIDTH, WIDTH)
+next_group_id = 1
 
 buttons = {
     name: pygame.Rect(15, 72 + i * 43, 120, 36)
     for i, name in enumerate(TOOLS)
 }
 gravity_button = pygame.Rect(15, 40, 120, 25)
+physics_button = pygame.Rect(15, 595, 120, 25)
+floor_button = pygame.Rect(15, 425, 120, 30)
+group_button = pygame.Rect(15, 465, 120, 30)
+ungroup_button = pygame.Rect(15, 505, 120, 30)
 delete_button = pygame.Rect(15, HEIGHT - 72, 120, 34)
 
 creating_object = False
@@ -78,7 +91,15 @@ def draw_toolbar(surface):
                 gravity_enabled)
     for name, rect in buttons.items():
         draw_button(surface, rect, name.title(), active_tool == name)
+    draw_button(surface, physics_button,
+                "Pause physics" if physics_running else "Run physics",
+                physics_running)
+    draw_button(surface, floor_button, "Floor settings")
+    draw_button(surface, group_button, "Group selected")
+    draw_button(surface, ungroup_button, "Ungroup")
     draw_button(surface, delete_button, "Delete selected", danger=True)
+    surface.blit(tiny_font.render("Shift-click / drag to select", True, WHITE),
+                 (12, 548))
     surface.blit(tiny_font.render("Select + Del key also works", True, WHITE),
                  (12, HEIGHT - 31))
 
@@ -165,6 +186,14 @@ def attach_rope_end_if_near(rope, index):
         rope.attach_endpoint(index, body, anchor)
 
 
+def attach_spring_end_if_near(spring, index):
+    point = spring.start if index == 0 else spring.end
+    found = find_attachment_body(point, max_distance=22)
+    if found:
+        body, anchor = found
+        spring.attach_endpoint(index, body, anchor)
+
+
 def attach_pulley_if_near(pulley, point):
     found = find_attachment_body(point, max_distance=28)
     if found:
@@ -181,6 +210,11 @@ def refresh_rope_routes():
         possible = [route_rope_over_pulley(rope, pulley) for pulley in pulleys]
         valid = [route for route in possible if route is not None]
         rope.route = min(valid, key=len) if valid else None
+        if getattr(rope, "_just_created", False):
+            if rope.route:
+                rope.rest_length = sum(rope.route[i].distance_to(rope.route[i + 1])
+                                       for i in range(len(rope.route) - 1))
+            rope._just_created = False
 
 
 def rope_endpoint_at(point):
@@ -211,31 +245,108 @@ def object_at(point):
     return None
 
 
-def delete_selected():
-    global selected_object, property_object
-    target = selected_object
-    if target is None:
+def set_selection(items):
+    global selected_objects, selected_object
+    selected_objects = list(dict.fromkeys(items))
+    selected_object = selected_objects[0] if selected_objects else None
+
+
+def object_bounds(obj):
+    if isinstance(obj, Block):
+        pts = obj.vertices()
+    elif isinstance(obj, Wedge):
+        pts = obj.vertices
+    elif isinstance(obj, (Disk, Pulley)):
+        c, r = obj.position, obj.radius
+        return pygame.Rect(round(c.x-r), round(c.y-r), round(2*r), round(2*r))
+    elif isinstance(obj, (Rope, Spring)):
+        pts = [obj.start, obj.end]
+    else:
+        return pygame.Rect(0, 0, 0, 0)
+    xs, ys = [p.x for p in pts], [p.y for p in pts]
+    return pygame.Rect(round(min(xs)), round(min(ys)),
+                       max(1, round(max(xs)-min(xs))),
+                       max(1, round(max(ys)-min(ys))))
+
+
+def group_selected():
+    global next_group_id
+    bodies = [o for o in selected_objects if isinstance(o, BODY_TYPES)]
+    if len(bodies) < 2:
         return
+    total = sum(b.mass for b in bodies)
+    center = sum((b.position * b.mass for b in bodies), pygame.Vector2()) / total
+    gid = next_group_id
+    next_group_id += 1
+    for body in bodies:
+        body._group_id = gid
+        body._group_offset = body.position - center
+        body.angular_velocity = 0.0
 
-    # Preserve world positions when a support body is deleted.
-    for obj in scene_objects:
-        if isinstance(obj, Pulley) and obj.hinge_body is target:
-            obj.detach()
-        elif isinstance(obj, Rope):
-            if obj.start_anchor is not None and obj.start_anchor[0] is target:
-                obj.detach_endpoint(0)
-            if obj.end_anchor is not None and obj.end_anchor[0] is target:
-                obj.detach_endpoint(1)
 
-    if target in scene_objects:
-        scene_objects.remove(target)
+def ungroup_selected():
+    for body in selected_objects:
+        if hasattr(body, "_group_id"):
+            del body._group_id
+            del body._group_offset
+
+
+def move_selection(delta):
+    moved = set()
+    for obj in selected_objects:
+        gid = getattr(obj, "_group_id", None)
+        if gid is not None:
+            if gid in moved:
+                continue
+            moved.add(gid)
+            for member in scene_objects:
+                if getattr(member, "_group_id", None) == gid:
+                    member.move(delta)
+        elif hasattr(obj, "move"):
+            obj.move(delta)
+        elif isinstance(obj, (Rope, Spring)):
+            obj.start = obj.start + delta
+            obj.end = obj.end + delta
+
+
+def open_floor_properties():
+    global property_object, property_fields, active_property_field, property_text
+    property_object = floor
+    property_fields = [("y", str(floor.y)), ("start_x", str(floor.start_x)),
+                       ("end_x", str(floor.end_x)), ("friction", str(floor.friction)),
+                       ("restitution", str(floor.restitution))]
+    active_property_field = None
+    property_text = ""
+
+
+def delete_selected():
+    global selected_object, selected_objects, property_object
+    targets = list(selected_objects) if selected_objects else ([selected_object] if selected_object else [])
+    if not targets:
+        return
+    for target in targets:
+        for obj in list(scene_objects):
+            if isinstance(obj, Pulley) and obj.hinge_body is target:
+                obj.detach()
+            elif isinstance(obj, (Rope, Spring)):
+                if obj.start_anchor is not None and obj.start_anchor[0] is target:
+                    obj.start = obj.start.copy()
+                if obj.end_anchor is not None and obj.end_anchor[0] is target:
+                    obj.end = obj.end.copy()
+        if target in scene_objects:
+            scene_objects.remove(target)
     selected_object = None
-    if property_object is target:
+    selected_objects = []
+    if property_object in targets:
         close_properties()
     refresh_rope_routes()
 
 
 def property_list(obj):
+    if isinstance(obj, Floor):
+        return [("y", str(obj.y)), ("start_x", str(obj.start_x)),
+                ("end_x", str(obj.end_x)), ("friction", str(obj.friction)),
+                ("restitution", str(obj.restitution))]
     attrs = ("mass", "friction", "spring_constant", "radius",
              "width", "height", "angle")
     return [(name, str(getattr(obj, name))) for name in attrs if hasattr(obj, name)]
@@ -264,8 +375,9 @@ def draw_properties(surface):
     pygame.draw.rect(surface, (250, 250, 250), panel)
     pygame.draw.rect(surface, INK, panel, 2)
     surface.blit(font.render("Object properties", True, INK), (panel.x + 18, panel.y + 14))
+    object_label = "Floor" if isinstance(property_object, Floor) else type(property_object).__name__
     surface.blit(small_font.render(
-        f"Object: {type(property_object).__name__}", True, INK),
+        f"Object: {object_label}", True, INK),
         (panel.x + 18, panel.y + 47))
 
     for i, (name, value) in enumerate(property_fields):
@@ -296,8 +408,21 @@ def apply_property_edit():
     name, _ = property_fields[active_property_field]
     try:
         value = float(property_text)
-        valid = value >= 0 if name == "friction" else value > 0
+        if name == "friction":
+            valid = value >= 0
+        elif name == "restitution":
+            valid = 0 <= value <= 1
+        elif name == "y":
+            valid = 120 <= value <= HEIGHT - 20
+        elif name == "start_x":
+            valid = TOOLBAR_WIDTH <= value <= floor.end_x - 50
+        elif name == "end_x":
+            valid = floor.start_x + 50 <= value <= WIDTH
+        else:
+            valid = value > 0
         if valid:
+            if name in ("start_x", "end_x"):
+                value = int(value)
             setattr(property_object, name, value)
             property_fields[active_property_field] = (name, str(value))
     except ValueError:
@@ -351,60 +476,105 @@ while running:
             if event.key in (pygame.K_DELETE, pygame.K_BACKSPACE):
                 delete_selected()
             elif event.key == pygame.K_ESCAPE:
-                selected_object = None
+                set_selection([])
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if gravity_button.collidepoint(event.pos):
                 gravity_enabled = not gravity_enabled
                 continue
+            if physics_button.collidepoint(event.pos):
+                physics_running = not physics_running
+                continue
             if delete_button.collidepoint(event.pos):
                 delete_selected()
+                continue
+            if floor_button.collidepoint(event.pos):
+                open_floor_properties()
+                continue
+            if group_button.collidepoint(event.pos):
+                group_selected()
+                continue
+            if ungroup_button.collidepoint(event.pos):
+                ungroup_selected()
                 continue
 
             clicked_tool = next((name for name, rect in buttons.items()
                                  if rect.collidepoint(event.pos)), None)
             if clicked_tool:
                 active_tool = clicked_tool
-                selected_object = None
+                if clicked_tool != "slingshot":
+                    set_selection([])
                 continue
 
             if event.pos[0] > TOOLBAR_WIDTH:
-                if active_tool == "select":
-                    # Rope endpoints are handles and take priority over body selection.
+                if active_tool == "slingshot":
+                    if isinstance(selected_object, BODY_TYPES):
+                        launch_dragging = True
+                        launch_start = selected_object.position.copy()
+                        launch_pull = pygame.Vector2(event.pos)
+                elif active_tool == "select":
+                    mods = pygame.key.get_mods()
+                    additive = bool(mods & (pygame.KMOD_SHIFT | pygame.KMOD_CTRL))
                     endpoint = rope_endpoint_at(event.pos)
                     if endpoint:
                         rope, index = endpoint
-                        selected_object = rope
+                        if rope not in selected_objects:
+                            set_selection([rope])
                         dragging_rope_end = (rope, index)
-                        if index == 0:
-                            rope.detach_endpoint(0)
-                        else:
-                            rope.detach_endpoint(1)
+                        rope.detach_endpoint(index)
                     else:
-                        selected_object = object_at(event.pos)
-                        last_mouse = pygame.Vector2(event.pos)
-
-                        if isinstance(selected_object, Pulley) and selected_object.hinge_hit(event.pos):
-                            dragging_hinge = True
-                        elif isinstance(selected_object, Wedge):
-                            dragging_vertex = selected_object.vertex_at(event.pos)
-                            dragging_body = dragging_vertex is None
-                        elif isinstance(selected_object, (Block, Disk)):
-                            dragging_body = True
+                        hit = object_at(event.pos)
+                        if hit is None:
+                            selection_start = pygame.Vector2(event.pos)
+                            selection_end = selection_start.copy()
+                            selection_rect_active = True
+                            if not additive:
+                                set_selection([])
+                        else:
+                            was_selected = hit in selected_objects
+                            if additive:
+                                items = list(selected_objects)
+                                if was_selected:
+                                    items.remove(hit)
+                                else:
+                                    items.append(hit)
+                                set_selection(items)
+                            elif not was_selected:
+                                set_selection([hit])
+                            if not (additive and was_selected):
+                                last_mouse = pygame.Vector2(event.pos)
+                                if len(selected_objects) == 1:
+                                    selected_object = hit
+                                    if isinstance(hit, Pulley) and hit.hinge_hit(event.pos):
+                                        dragging_hinge = True
+                                    elif isinstance(hit, Wedge):
+                                        dragging_vertex = hit.vertex_at(event.pos)
+                                        dragging_body = dragging_vertex is None
+                                    elif isinstance(hit, (Block, Disk)):
+                                        dragging_body = True
+                                else:
+                                    dragging_body = True
                 else:
                     creating_object = True
                     start_pos = event.pos
                     current_pos = event.pos
 
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if abs(event.pos[1] - floor.y) <= 10 and event.pos[0] >= TOOLBAR_WIDTH:
+                open_floor_properties()
+                continue
             obj = object_at(event.pos)
             if obj is not None:
-                selected_object = obj
+                set_selection([obj])
                 open_properties(obj)
 
         elif event.type == pygame.MOUSEMOTION:
-            if creating_object:
+            if selection_rect_active:
+                selection_end = pygame.Vector2(event.pos)
+            elif creating_object:
                 current_pos = event.pos
+            elif launch_dragging:
+                launch_pull = pygame.Vector2(event.pos)
             elif dragging_rope_end is not None:
                 rope, index = dragging_rope_end
                 if index == 0:
@@ -418,10 +588,30 @@ while running:
                 selected_object.set_vertex_world(dragging_vertex, event.pos)
             elif dragging_body and selected_object is not None and last_mouse is not None:
                 delta = pygame.Vector2(event.pos) - last_mouse
-                selected_object.move(delta)
+                move_selection(delta)
                 last_mouse = pygame.Vector2(event.pos)
 
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if selection_rect_active:
+                rect = pygame.Rect(int(selection_start.x), int(selection_start.y),
+                                   int(selection_end.x - selection_start.x),
+                                   int(selection_end.y - selection_start.y)).normalize()
+                if rect.width > 3 or rect.height > 3:
+                    hits = [obj for obj in scene_objects if object_bounds(obj).colliderect(rect)]
+                    set_selection(hits)
+                selection_rect_active = False
+                selection_start = selection_end = None
+
+            if launch_dragging and isinstance(selected_object, BODY_TYPES):
+                # Slingshot calibration: 40 screen pixels of pull = 1 m/s.
+                pull = launch_start - pygame.Vector2(event.pos)
+                selected_object.velocity = pull / 40.0
+                selected_object.angular_velocity = 0.0
+                selected_object.acceleration.update(0, 0)
+                physics_running = True
+                launch_dragging = False
+                launch_start = launch_pull = None
+
             if creating_object:
                 obj = make_object(active_tool, start_pos, event.pos)
                 if obj is not None:
@@ -431,6 +621,9 @@ while running:
                     elif isinstance(obj, Rope):
                         attach_rope_end_if_near(obj, 0)
                         attach_rope_end_if_near(obj, 1)
+                    elif isinstance(obj, Spring):
+                        attach_spring_end_if_near(obj, 0)
+                        attach_spring_end_if_near(obj, 1)
                 creating_object = False
 
             if dragging_rope_end is not None:
@@ -455,6 +648,12 @@ while running:
                 selected_object.rotate(event.y * step)
                 refresh_rope_routes()
 
+    if physics_running:
+        dt = clock.get_time() / 1000.0
+        step_bodies(scene_objects, dt, gravity_enabled, floor.y,
+                    floor.friction, floor.restitution,
+                    floor.start_x, floor.end_x)
+
     screen.fill(BACKGROUND)
     draw_grid(screen)
     floor.draw(screen)
@@ -462,20 +661,58 @@ while running:
     # Draw bodies and mechanical elements first.
     for obj in scene_objects:
         if not isinstance(obj, Rope):
-            obj.draw(screen, obj is selected_object)
+            obj.draw(screen, obj in selected_objects)
 
     # Routes update as bodies/pulleys move.
     refresh_rope_routes()
     for obj in scene_objects:
         if isinstance(obj, Rope):
-            obj.draw(screen, obj is selected_object)
+            obj.draw(screen, obj in selected_objects)
 
-    if isinstance(selected_object, Wedge):
+    # Always-visible geometry annotations and live vectors for every dynamic body.
+    for body in scene_objects:
+        if not isinstance(body, BODY_TYPES):
+            continue
+        origin = body.position
+        vx, vy = body.velocity.x, body.velocity.y
+        ax, ay = body.acceleration.x, body.acceleration.y
+        # Keep arrows readable without hiding their numerical values.
+        draw_vector_arrow(screen, origin, (vx, -vy),
+                          (35, 105, 210), scale=16.0, width=2)
+        draw_vector_arrow(screen, origin, (ax, -ay),
+                          (205, 65, 55), scale=2.0, width=2)
+        value = tiny_font.render(f"v=({vx:.2f}, {vy:.2f}) m/s", True, (25, 85, 175))
+        screen.blit(value, (round(origin.x + 9), round(origin.y + 9)))
+        value = tiny_font.render(f"a=({ax:.2f}, {ay:.2f}) m/s²", True, (175, 55, 45))
+        screen.blit(value, (round(origin.x + 9), round(origin.y + 22)))
+        if isinstance(body, Wedge):
+            angle_label = small_font.render(
+                f"{body.angle_degrees():.1f}°", True, (110, 65, 155))
+            bounds = body.vertices
+            label_pos = (round(min(v.x for v in bounds) + 5),
+                         round(min(v.y for v in bounds) - 20))
+            screen.blit(angle_label, label_pos)
+
+    # Slingshot preview: arrow points in the direction the body will travel.
+    if launch_dragging and launch_start is not None and launch_pull is not None:
+        launch_vector = launch_start - launch_pull
+        draw_vector_arrow(screen, launch_start, launch_vector,
+                          (35, 155, 90), scale=1.0, width=3)
+        angle = math.degrees(math.atan2(-launch_vector.y, launch_vector.x))
+        speed = launch_vector.length() / 40.0
         label = small_font.render(
-            f"Inclination: {selected_object.angle_degrees():.1f} deg", True, INK
-        )
-        screen.blit(label, (round(selected_object.position.x + 12),
-                            round(selected_object.position.y - 30)))
+            f"{speed:.1f} m/s  |  {angle:.1f} deg", True, (20, 110, 65))
+        screen.blit(label, (round(launch_start.x + 15), round(launch_start.y - 28)))
+
+    if selection_rect_active and selection_start is not None and selection_end is not None:
+        rect = pygame.Rect(int(selection_start.x), int(selection_start.y),
+                           int(selection_end.x - selection_start.x),
+                           int(selection_end.y - selection_start.y))
+        rect.normalize()  # normalize() mutates the Rect and returns None
+        pygame.draw.rect(screen, (55, 125, 210), rect, 1)
+        overlay = pygame.Surface((max(1, rect.width), max(1, rect.height)), pygame.SRCALPHA)
+        overlay.fill((55, 125, 210, 28))
+        screen.blit(overlay, rect.topleft)
 
     draw_gravity_indicator(screen, font, gravity_enabled)
     draw_toolbar(screen)
